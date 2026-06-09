@@ -1,0 +1,67 @@
+# ============================================================
+#  AI Receptionist — Business Configuration
+#  Edit this file to customize the system for your company.
+# ============================================================
+
+company:
+  name: "Sunrise Windows & Doors"       # Change to your company name
+  owner_name: "Alex"                     # First name of the business owner
+  phone: "+15551234567"                  # Owner's cell phone (E.164 format)
+  email: "owner@sunrisewindows.com"      # Owner's email for lead notifications
+  service_area: "Metro Atlanta area"     # Used when callers ask about coverage
+
+hours:
+  monday_friday: "8am – 6pm"
+  saturday: "9am – 3pm"
+  sunday: "Closed"
+  timezone: "America/New_York"
+
+notifications:
+  send_sms: true      # Text the owner after each call
+  send_email: true    # Email the owner after each call
+
+ai:
+  # The first thing the AI says when a call is answered.
+  # {company_name} is replaced automatically.
+  greeting: >
+    Thank you for calling {company_name}.
+    We're helping another customer right now, but I can collect your
+    information for a free window estimate.
+    May I ask a few quick questions?
+
+  # The final message spoken before hanging up.
+  closing_message: >
+    Thank you so much for calling {company_name}!
+    Someone from our team will be in touch with you soon.
+    Have a wonderful day, and we look forward to helping you!
+
+  # Twilio Polly voice to use. Options: Polly.Joanna, Polly.Matthew, Polly.Kendra, Polly.Joey
+  voice: "Polly.Joanna"
+
+  # OpenAI model. gpt-4o-mini is fast and inexpensive for this workload.
+  model: "gpt-4o-mini"
+
+escalation:
+  # Words that trigger URGENT status on the lead
+  urgent_keywords:
+    - "leaking"
+    - "leak"
+    - "broken glass"
+    - "shattered"
+    - "storm damage"
+    - "tornado"
+    - "hurricane"
+    - "water coming in"
+    - "water damage"
+    - "can't close"
+    - "cannot close"
+    - "won't close"
+    - "security issue"
+    - "break-in"
+    - "broke in"
+    - "emergency"
+    - "urgent"
+    - "right away"
+    - "as soon as possible"
+    - "today"
+    - "tonight"
