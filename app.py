@@ -148,6 +148,15 @@ spoken a warm closing like "Someone from {COMPANY_NAME} will be in touch soon!"
 Current collected data will be injected before this prompt on each turn.
 """
 
+# ── Knowledge base (auto-loaded from knowledge_base.json if present) ──────────
+_KB_FILE = os.path.join(os.path.dirname(__file__), "knowledge_base.json")
+if os.path.exists(_KB_FILE):
+    with open(_KB_FILE) as _f:
+        _kb = [item for item in json.load(_f) if item.get("q") and item.get("a")]
+    if _kb:
+        _kb_text = "\n".join(f"Q: {item['q']}\nA: {item['a']}" for item in _kb)
+        AI_SYSTEM += f"\n\nBUSINESS KNOWLEDGE — use these answers verbatim when asked:\n{_kb_text}\n"
+
 # ── Database ──────────────────────────────────────────────────────────────────
 
 def _db():

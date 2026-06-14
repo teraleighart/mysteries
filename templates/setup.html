@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Receptionist Setup</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #f0f4f8;
+  color: #1e293b;
+  line-height: 1.5;
+  padding: 0 0 80px;
+}
+
+.hero {
+  background: #1d4ed8;
+  color: #fff;
+  padding: 36px 24px 32px;
+  text-align: center;
+}
+.hero h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.02em; }
+.hero p  { margin-top: 8px; opacity: .85; font-size: .97rem; }
+
+.container { max-width: 660px; margin: 0 auto; padding: 0 16px; }
+
+.card {
+  background: #fff;
+  border-radius: 10px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.08);
+  margin-top: 24px;
+  overflow: hidden;
+}
+.card-head {
+  background: #1e293b;
+  color: #fff;
+  padding: 14px 20px;
+  font-size: .88rem;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.card-head .num {
+  background: #1d4ed8;
+  border-radius: 50%;
+  width: 22px; height: 22px;
+  display: inline-flex;
+  align-items: center; justify-content: center;
+  font-size: .78rem;
+  flex-shrink: 0;
+}
+.card-body { padding: 20px; }
+
+label {
+  display: block;
+  font-size: .85rem;
+  font-weight: 600;
+  color: #475569;
+  margin-bottom: 5px;
+  margin-top: 16px;
+}
+label:first-child { margin-top: 0; }
+
+.hint {
+  font-size: .78rem;
+  color: #94a3b8;
+  margin-top: 2px;
+  font-weight: 400;
+}
+
+input[type=text], input[type=email], input[type=tel], input[type=password], select {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: .95rem;
+  background: #f8fafc;
+  transition: border-color .15s, background .15s;
+  color: #1e293b;
+}
+input:focus, select:focus {
+  outline: none;
+  border-color: #1d4ed8;
+  background: #fff;
+}
+input.readonly-q {
+  background: #f1f5f9;
+  color: #64748b;
+  cursor: default;
+  border-style: dashed;
+}
+
+.row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 500px) { .row-2 { grid-template-columns: 1fr; } }
+
+/* Q&A table */
+#qa-list { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+.qa-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 28px;
+  gap: 8px;
+  align-items: start;
+}
+.qa-row input { margin-top: 0; }
+.qa-remove {
+  background: none; border: none; color: #94a3b8;
+  font-size: 1.2rem; cursor: pointer; padding: 8px 4px;
+  line-height: 1;
+}
+.qa-remove:hover { color: #ef4444; }
+.qa-labels {
+  display: grid;
+  grid-template-columns: 1fr 1fr 28px;
+  gap: 8px;
+  font-size: .78rem;
+  font-weight: 600;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  margin-bottom: 6px;
+}
+
+.btn-add {
+  margin-top: 12px;
+  background: none;
+  border: 1.5px dashed #cbd5e1;
+  border-radius: 6px;
+  padding: 8px 14px;
+  color: #64748b;
+  font-size: .88rem;
+  cursor: pointer;
+  width: 100%;
+  transition: border-color .15s, color .15s;
+}
+.btn-add:hover { border-color: #1d4ed8; color: #1d4ed8; }
+
+.voice-options { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.voice-opt { display: none; }
+.voice-opt + label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 20px;
+  font-size: .88rem;
+  cursor: pointer;
+  color: #475569;
+  margin-top: 0;
+  font-weight: 500;
+  transition: all .15s;
+}
+.voice-opt:checked + label { border-color: #1d4ed8; background: #eff6ff; color: #1d4ed8; }
+
+.submit-bar {
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  background: #fff;
+  border-top: 1px solid #e2e8f0;
+  padding: 14px 24px;
+  text-align: center;
+}
+.btn-download {
+  background: #1d4ed8;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 14px 36px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, transform .1s;
+  letter-spacing: .01em;
+}
+.btn-download:hover  { background: #1e40af; }
+.btn-download:active { transform: scale(.98); }
+.btn-download:disabled { background: #94a3b8; cursor: not-allowed; }
+
+a.link { color: #1d4ed8; text-decoration: none; font-size: .8rem; }
+a.link:hover { text-decoration: underline; }
+
+.info-box {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  padding: 12px 14px;
+  font-size: .85rem;
+  color: #1e40af;
+  margin-top: 12px;
+}
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <h1>AI Receptionist Setup</h1>
+  <p>Fill this out once. Download your package. You're done.</p>
+</div>
+
+<div class="container">
+
+  <!-- 1. Business Info -->
+  <div class="card">
+    <div class="card-head"><span class="num">1</span> Your Business</div>
+    <div class="card-body">
+      <label>Company Name <span style="color:#ef4444">*</span></label>
+      <input type="text" name="company_name" form="setup" required placeholder="Sunrise Windows & Doors">
+
+      <label>Your current business phone number</label>
+      <input type="tel" name="existing_phone" form="setup" placeholder="+1 (555) 234-5678">
+      <p class="hint">Just for your reference in the setup guide — callers dial this number as usual.</p>
+
+      <div class="row-2">
+        <div>
+          <label>Your cell (for text alerts) <span style="color:#ef4444">*</span></label>
+          <input type="tel" name="owner_phone" form="setup" required placeholder="+15551234567">
+        </div>
+        <div>
+          <label>Your email (for lead reports) <span style="color:#ef4444">*</span></label>
+          <input type="email" name="owner_email" form="setup" required placeholder="you@email.com">
+        </div>
+      </div>
+
+      <label>City / Service area <span style="color:#ef4444">*</span></label>
+      <input type="text" name="service_area" form="setup" required placeholder="Metro Atlanta, GA">
+    </div>
+  </div>
+
+  <!-- 2. API Keys -->
+  <div class="card">
+    <div class="card-head"><span class="num">2</span> API Keys</div>
+    <div class="card-body">
+
+      <div class="info-box">
+        You'll need three free accounts if you don't have them already:
+        <strong>Twilio</strong> (your AI phone number),
+        <strong>OpenAI</strong> (the AI brain), and
+        <strong>Gmail</strong> (email reports). Instructions in the README.
+      </div>
+
+      <label>Twilio Account SID <span style="color:#ef4444">*</span>
+        <a class="link" href="https://console.twilio.com" target="_blank">→ console.twilio.com</a>
+      </label>
+      <input type="text" name="twilio_sid" form="setup" required placeholder="ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">
+
+      <label>Twilio Auth Token <span style="color:#ef4444">*</span></label>
+      <input type="password" name="twilio_token" form="setup" required placeholder="your auth token">
+
+      <label>Twilio Phone Number <span style="color:#ef4444">*</span></label>
+      <input type="tel" name="twilio_number" form="setup" required placeholder="+15559876543">
+      <p class="hint">This is the number callers will reach. Buy one in the Twilio console for ~$1/month.</p>
+
+      <label>OpenAI API Key <span style="color:#ef4444">*</span>
+        <a class="link" href="https://platform.openai.com/api-keys" target="_blank">→ platform.openai.com</a>
+      </label>
+      <input type="password" name="openai_key" form="setup" required placeholder="sk-proj-...">
+
+      <label>Gmail address (for email lead reports)</label>
+      <input type="email" name="smtp_user" form="setup" placeholder="yourname@gmail.com">
+
+      <label>Gmail App Password
+        <a class="link" href="https://myaccount.google.com/apppasswords" target="_blank">→ create one here</a>
+      </label>
+      <input type="password" name="smtp_password" form="setup" placeholder="xxxx xxxx xxxx xxxx">
+      <p class="hint">16-character code from Google — NOT your regular Gmail password.</p>
+    </div>
+  </div>
+
+  <!-- 3. AI Voice -->
+  <div class="card">
+    <div class="card-head"><span class="num">3</span> AI Voice</div>
+    <div class="card-body">
+      <p style="font-size:.88rem;color:#64748b;margin-bottom:12px">Pick the voice your callers will hear.</p>
+      <div class="voice-options">
+        <input class="voice-opt" type="radio" name="ai_voice" id="v1" value="Polly.Joanna" form="setup" checked>
+        <label for="v1">Joanna <span style="color:#94a3b8;font-weight:400">(female, US)</span></label>
+
+        <input class="voice-opt" type="radio" name="ai_voice" id="v2" value="Polly.Matthew" form="setup">
+        <label for="v2">Matthew <span style="color:#94a3b8;font-weight:400">(male, US)</span></label>
+
+        <input class="voice-opt" type="radio" name="ai_voice" id="v3" value="Polly.Kendra" form="setup">
+        <label for="v3">Kendra <span style="color:#94a3b8;font-weight:400">(female, US)</span></label>
+
+        <input class="voice-opt" type="radio" name="ai_voice" id="v4" value="Polly.Joey" form="setup">
+        <label for="v4">Joey <span style="color:#94a3b8;font-weight:400">(male, US)</span></label>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Q&A Knowledge Base -->
+  <div class="card">
+    <div class="card-head"><span class="num">4</span> Your AI's Knowledge Base</div>
+    <div class="card-body">
+      <p style="font-size:.88rem;color:#64748b;margin-bottom:16px">
+        When callers ask these questions, the AI will answer with exactly what you write here.
+        Leave an answer blank and the AI will collect that info as part of the estimate intake instead.
+      </p>
+
+      <div class="qa-labels">
+        <span>Question</span><span>Your Answer</span><span></span>
+      </div>
+      <div id="qa-list">
+        <!-- Pre-loaded common questions -->
+      </div>
+
+      <button type="button" class="btn-add" onclick="addQA()">+ Add your own question</button>
+    </div>
+  </div>
+
+</div><!-- /container -->
+
+<!-- Hidden form that actually submits -->
+<form id="setup" action="/generate" method="POST"></form>
+
+<div class="submit-bar">
+  <button class="btn-download" type="submit" form="setup">
+    Download My Receptionist Package
+  </button>
+</div>
+
+<script>
+const PRESET_QA = [
+  { q: "What are your hours?",                      a: "" },
+  { q: "Do you offer free estimates?",              a: "" },
+  { q: "Are you licensed and insured?",             a: "" },
+  { q: "What cities or areas do you serve?",        a: "" },
+  { q: "How long does installation usually take?",  a: "" },
+  { q: "Do you offer a warranty?",                  a: "" },
+  { q: "What window brands do you carry?",          a: "" },
+  { q: "Can you install patio doors?",              a: "" },
+];
+
+function makeRow(q, a, removable) {
+  const div = document.createElement("div");
+  div.className = "qa-row";
+  div.innerHTML = `
+    <input type="text" name="q" form="setup" value="${esc(q)}"
+      placeholder="Question" ${removable ? "" : 'class="readonly-q" readonly'}>
+    <input type="text" name="a" form="setup" value="${esc(a)}" placeholder="Your answer">
+    <button type="button" class="qa-remove" onclick="this.closest('.qa-row').remove()"
+      title="Remove">${removable ? "×" : ""}</button>
+  `;
+  return div;
+}
+
+function addQA(q, a, removable) {
+  document.getElementById("qa-list").appendChild(makeRow(q || "", a || "", removable !== false));
+}
+
+function esc(s) { return (s||"").replace(/"/g, "&quot;"); }
+
+// Render preset rows
+PRESET_QA.forEach(item => addQA(item.q, item.a, false));
+</script>
+</body>
+</html>
