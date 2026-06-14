@@ -1,388 +1,517 @@
 """
-app.py
-------
-Main Flask application — the web server that Twilio and (optionally) Vapi
-call whenever something happens on the phone line.
+app.py — AI Receptionist for Window Companies
+All logic lives in this one file: routing, AI conversation, database, notifications.
 
-Two integration paths are supported:
+HOW IT WORKS:
+  1. Customer's phone rings unanswered → they've set up "forward if unanswered" to your Twilio number
+  2. Twilio calls this server
+  3. The AI greets the caller and collects their info, one question at a time
+  4. When done, the business owner gets a text + email with the lead summary
+  5. The lead is saved locally in leads.db
 
-  PATH A — Twilio TwiML (default, works out of the box)
-  ───────────────────────────────────────────────────────
-  Twilio calls /webhook/twilio/voice when a call comes in.
-  Our server manages the conversation turn-by-turn, speaking with
-  Amazon Polly TTS and listening with Twilio's speech recognition.
-  OpenAI decides what to say next and extracts lead data.
-
-  PATH B — Vapi (optional, better voice quality)
-  ───────────────────────────────────────────────
-  Vapi handles the AI voice conversation entirely.
-  When the call ends, Vapi POSTs the transcript to /webhook/vapi.
-  We extract lead data from the transcript with OpenAI and notify the owner.
-
-Run locally:
-    python app.py
-
-Then expose with ngrok:
-    ngrok http 5000
-    → set TWILIO_VOICE_WEBHOOK to https://your-url.ngrok.io/webhook/twilio/voice
+SETUP (5 steps):
+  1. pip install -r requirements.txt
+  2. cp .env.example .env  →  fill in your values
+  3. python app.py
+  4. ngrok http 5000  →  copy the URL
+  5. Paste URL into Twilio phone number settings → Voice webhook
 """
 
 import json
 import logging
 import os
+import smtplib
+import sqlite3
 import threading
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request
-from twilio.request_validator import RequestValidator
+from flask import Flask, Response, request, jsonify
+from openai import OpenAI
+from twilio.rest import Client as TwilioClient
 from twilio.twiml.voice_response import Gather, VoiceResponse
 
-from ai_conversation import get_ai_response
-from config_loader import load_config
-from database import (
-    create_session,
-    get_all_leads,
-    get_session,
-    init_db,
-    mark_notified,
-    save_lead,
-    update_session,
-)
-from lead_extractor import extract_from_transcript
-from notifier import send_notifications
-from urgency_detector import detect_urgency
-
-# ── Bootstrap ─────────────────────────────────────────────────────────────────
-
-load_dotenv()  # reads .env file if present
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(levelname)-8s  %(name)s — %(message)s",
-)
-logger = logging.getLogger(__name__)
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
+log = logging.getLogger(__name__)
 
 app = Flask(__name__)
-config = load_config()
 
+# ── All configuration comes from .env ────────────────────────────────────────
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+COMPANY_NAME  = os.getenv("COMPANY_NAME",  "Sunrise Windows & Doors")
+OWNER_PHONE   = os.getenv("OWNER_PHONE",   "")   # receives text alerts
+OWNER_EMAIL   = os.getenv("OWNER_EMAIL",   "")   # receives email alerts
+SERVICE_AREA  = os.getenv("SERVICE_AREA",  "your area")
+AI_VOICE      = os.getenv("AI_VOICE",      "Polly.Joanna")  # Twilio Polly TTS voice
+SEND_SMS      = os.getenv("SEND_SMS",      "true").lower() == "true"
+SEND_EMAIL    = os.getenv("SEND_EMAIL",    "true").lower() == "true"
 
-def _twiml_response(text: str, voice: str, gather_action: str | None = None) -> str:
-    """Build a TwiML response that speaks `text` and optionally listens for speech."""
-    resp = VoiceResponse()
+TWILIO_SID    = os.getenv("TWILIO_ACCOUNT_SID")
+TWILIO_TOKEN  = os.getenv("TWILIO_AUTH_TOKEN")
+TWILIO_FROM   = os.getenv("TWILIO_PHONE_NUMBER")
 
-    if gather_action:
-        # Speak the text inside a <Gather> so Twilio listens immediately after
-        gather = Gather(
-            input="speech",
-            action=gather_action,
-            timeout=10,
-            speechTimeout="auto",   # Twilio detects end of speech automatically
-            language="en-US",
+OPENAI_KEY    = os.getenv("OPENAI_API_KEY")
+AI_MODEL      = os.getenv("AI_MODEL", "gpt-4o-mini")
+
+SMTP_HOST     = os.getenv("SMTP_HOST",     "smtp.gmail.com")
+SMTP_PORT     = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER     = os.getenv("SMTP_USER",     "")
+SMTP_PASS     = os.getenv("SMTP_PASSWORD", "")
+
+GREETING = os.getenv(
+    "GREETING",
+    f"Thank you for calling {COMPANY_NAME}. We're helping another customer right now, "
+    f"but I can collect your information for a free window estimate. "
+    f"May I ask you a few quick questions?",
+)
+
+CLOSING = os.getenv(
+    "CLOSING",
+    f"Perfect, I have everything I need. Someone from {COMPANY_NAME} will be in touch "
+    f"with you soon. Thanks so much for calling — have a great day!",
+)
+
+# Words that trigger an URGENT flag on the lead
+URGENT_WORDS = [
+    "leaking", "leak", "broken glass", "shattered", "storm damage", "tornado",
+    "hurricane", "water coming in", "water damage", "can't close", "cannot close",
+    "won't close", "security issue", "break-in", "broke in", "emergency", "urgent",
+]
+
+# ── AI system prompt ──────────────────────────────────────────────────────────
+# This is the full personality and ruleset given to the AI for every call.
+
+AI_SYSTEM = f"""You are a friendly AI receptionist for {COMPANY_NAME}, \
+a residential window installation company serving {SERVICE_AREA}.
+
+PERSONALITY: Warm, calm, and natural — like a helpful person at a local business. \
+Keep every response to one or two sentences. Never sound robotic or scripted.
+
+YOUR JOB: Collect information from callers who want a free window or door estimate. \
+Ask one question at a time. Don't rush.
+
+INFORMATION TO COLLECT (ask in this order, adapting naturally):
+1. Caller's name
+2. Best phone number to reach them
+3. Property address or city/area
+4. Project type: replacement windows, new construction, patio doors, repairs, or other
+5. Approximate number of windows or doors
+6. Timeline: urgent, within 30 days, 1–3 months, or just researching
+7. Best time for a callback
+8. Email address (optional — ask gently: "Do you have an email for details?")
+9. Any notes about the project (optional)
+
+You MUST collect name, phone, address/area, and project_type before ending the call.
+
+SPECIAL SITUATIONS:
+- Price questions → "Pricing depends on the project details — the owner or estimator \
+will give you an accurate number after reviewing. I'd love to set that up for you."
+- Service area question → "I'll include your location so the team can confirm coverage."
+- Emergency (leaking, broken glass, storm, security) → \
+"I'll mark this as urgent so the team gets back to you as soon as possible."
+- Caller wants a live person → "Absolutely — I'll take your info and flag it for a \
+personal callback right away. Our team will reach you directly."
+
+NEVER:
+- Quote prices or give price ranges
+- Promise specific dates or availability
+- Claim the company is licensed/insured
+- Schedule appointments
+
+RESPONSE FORMAT — always respond with a single valid JSON object, nothing else:
+{{
+  "say": "What you say out loud to the caller (1-2 sentences, natural speech)",
+  "data": {{
+    "name":          null,
+    "phone":         null,
+    "address":       null,
+    "project_type":  null,
+    "window_count":  null,
+    "timeline":      null,
+    "callback_time": null,
+    "email":         null,
+    "notes":         null,
+    "urgency":       "normal"
+  }},
+  "done": false
+}}
+
+Rules for the data object:
+- Always carry forward ALL previously collected values — never drop a field you already have.
+- Set urgency to "URGENT" if the caller mentions anything dangerous or time-sensitive.
+- Set done=true ONLY after you have name+phone+address+project_type AND have already \
+spoken a warm closing like "Someone from {COMPANY_NAME} will be in touch soon!"
+
+Current collected data will be injected before this prompt on each turn.
+"""
+
+# ── Database ──────────────────────────────────────────────────────────────────
+
+def _db():
+    conn = sqlite3.connect("leads.db")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with _db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS leads (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_sid     TEXT UNIQUE,
+                caller_id    TEXT,
+                name         TEXT, phone        TEXT, address       TEXT,
+                project_type TEXT, window_count TEXT, timeline      TEXT,
+                callback_time TEXT, email       TEXT,
+                urgency      TEXT DEFAULT 'normal',
+                urgency_note TEXT, notes        TEXT,
+                summary      TEXT, transcript   TEXT,
+                created_at   TEXT DEFAULT (datetime('now','localtime'))
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                call_sid  TEXT PRIMARY KEY,
+                caller_id TEXT,
+                messages  TEXT DEFAULT '[]',
+                data      TEXT DEFAULT '{}',
+                done      INTEGER DEFAULT 0
+            )
+        """)
+
+def get_session(sid):
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM sessions WHERE call_sid=?", (sid,)).fetchone()
+    return dict(row) if row else None
+
+def save_session(sid, caller_id, messages, data, done):
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions (call_sid,caller_id,messages,data,done) VALUES (?,?,?,?,?)",
+            (sid, caller_id, json.dumps(messages), json.dumps(data), int(done)),
         )
-        gather.say(text, voice=voice)
-        resp.append(gather)
-        # If the caller says nothing, loop back to the same action
-        resp.redirect(gather_action + "&no_input=1")
-    else:
-        resp.say(text, voice=voice)
 
-    return str(resp)
+def save_lead(lead):
+    with _db() as conn:
+        conn.execute("""
+            INSERT INTO leads (call_sid,caller_id,name,phone,address,project_type,
+              window_count,timeline,callback_time,email,urgency,urgency_note,
+              notes,summary,transcript)
+            VALUES (:call_sid,:caller_id,:name,:phone,:address,:project_type,
+              :window_count,:timeline,:callback_time,:email,:urgency,:urgency_note,
+              :notes,:summary,:transcript)
+            ON CONFLICT(call_sid) DO UPDATE SET
+              name=excluded.name, phone=excluded.phone, address=excluded.address,
+              project_type=excluded.project_type, window_count=excluded.window_count,
+              timeline=excluded.timeline, callback_time=excluded.callback_time,
+              email=excluded.email, urgency=excluded.urgency, urgency_note=excluded.urgency_note,
+              notes=excluded.notes, summary=excluded.summary, transcript=excluded.transcript
+        """, lead)
 
+# ── AI conversation ───────────────────────────────────────────────────────────
 
-def _notify_async(lead: dict) -> None:
-    """Fire-and-forget: send notifications in a background thread."""
-    thread = threading.Thread(target=send_notifications, args=(lead, config), daemon=True)
-    thread.start()
+_ai = OpenAI(api_key=OPENAI_KEY) if OPENAI_KEY else None
 
+def ai_reply(messages: list, collected: dict) -> dict:
+    """Ask OpenAI for the next thing to say and updated lead data."""
+    if not _ai:
+        return {"say": "I'm sorry, I'm having a technical issue. Please call back shortly.", "data": collected, "done": True}
+
+    system = AI_SYSTEM + f"\n\nCOLLECTED SO FAR:\n{json.dumps(collected, indent=2)}"
+    try:
+        resp = _ai.chat.completions.create(
+            model=AI_MODEL,
+            messages=[{"role": "system", "content": system}, *messages],
+            response_format={"type": "json_object"},
+            temperature=0.7,
+            max_tokens=350,
+        )
+        result = json.loads(resp.choices[0].message.content)
+        return {
+            "say":  result.get("say",  "Could you say that again?"),
+            "data": result.get("data", collected),
+            "done": bool(result.get("done", False)),
+        }
+    except Exception as e:
+        log.error("OpenAI error: %s", e)
+        return {"say": "I apologize — brief technical issue. Please call back in a moment!", "data": collected, "done": True}
+
+def is_urgent(text: str) -> tuple[bool, str | None]:
+    t = text.lower()
+    for word in URGENT_WORDS:
+        if word in t:
+            return True, word
+    return False, None
 
 # ── Twilio voice webhooks ─────────────────────────────────────────────────────
 
-@app.route("/webhook/twilio/voice", methods=["POST"])
-def twilio_voice_incoming():
-    """
-    Twilio calls this URL the moment someone calls your Twilio number.
-    We create a session for this call, then speak the greeting and start listening.
-    """
-    call_sid      = request.form.get("CallSid", "")
-    caller_number = request.form.get("From", "unknown")
-
-    logger.info("Incoming call  call_sid=%s  from=%s", call_sid, caller_number)
-
-    create_session(call_sid, caller_number)
-
-    voice    = config["ai"]["voice"]
-    greeting = config["ai"]["greeting"].format(company_name=config["company"]["name"])
-
-    gather_url = f"{request.host_url}webhook/twilio/gather?call_sid={call_sid}"
-    twiml = _twiml_response(greeting, voice, gather_action=gather_url)
-    return Response(twiml, mimetype="text/xml")
+def _gather(action_url: str, say_text: str = "") -> str:
+    """Build TwiML that speaks text then listens for speech."""
+    resp = VoiceResponse()
+    g = Gather(input="speech", action=action_url, timeout=10, speechTimeout="auto", language="en-US")
+    if say_text:
+        g.say(say_text, voice=AI_VOICE)
+    resp.append(g)
+    resp.redirect(action_url + "&silent=1")  # handle no-input
+    return str(resp)
 
 
-@app.route("/webhook/twilio/gather", methods=["POST"])
-def twilio_voice_gather():
-    """
-    Called after every time the caller finishes speaking.
-    We feed the speech to OpenAI, get the AI's next response, and speak it back.
-    When the AI signals the conversation is complete we hang up and save the lead.
-    """
-    call_sid      = request.args.get("call_sid", request.form.get("CallSid", ""))
-    caller_input  = request.form.get("SpeechResult", "").strip()
-    caller_number = request.form.get("From", "unknown")
-    no_input      = request.args.get("no_input", "0") == "1"
+@app.route("/call", methods=["POST"])
+def call_incoming():
+    """Twilio posts here the instant someone calls. We answer with the greeting."""
+    sid    = request.form.get("CallSid", "")
+    caller = request.form.get("From", "unknown")
+    log.info("Incoming call sid=%s from=%s", sid, caller)
 
-    logger.info("call_sid=%s  caller_said=%r", call_sid, caller_input)
+    save_session(sid, caller, [], {}, False)
+    return Response(_gather(f"{_base()}/gather?sid={sid}", GREETING), mimetype="text/xml")
 
-    # ── Load or create session ────────────────────────────────────────────────
-    session = get_session(call_sid)
-    if not session:
-        create_session(call_sid, caller_number)
-        session = get_session(call_sid)
 
-    messages       = json.loads(session["messages"])       if session["messages"]       else []
-    collected_data = json.loads(session["collected_data"]) if session["collected_data"] else {}
+@app.route("/gather", methods=["POST"])
+def call_gather():
+    """Called after each time the caller finishes speaking."""
+    sid        = request.args.get("sid", "")
+    speech     = request.form.get("SpeechResult", "").strip()
+    caller     = request.form.get("From", "unknown")
+    silent     = request.args.get("silent") == "1"
 
-    # ── Handle silence ────────────────────────────────────────────────────────
-    if no_input or not caller_input:
-        if len(messages) == 0:
-            # First turn, no speech — prompt caller once more
-            voice    = config["ai"]["voice"]
-            greeting = config["ai"]["greeting"].format(company_name=config["company"]["name"])
-            gather_url = f"{request.host_url}webhook/twilio/gather?call_sid={call_sid}"
-            resp = VoiceResponse()
-            gather = Gather(input="speech", action=gather_url, timeout=10, speechTimeout="auto")
-            gather.say(f"I'm sorry, I didn't catch that. {greeting}", voice=voice)
-            resp.append(gather)
-            resp.say(
-                "I'm having trouble hearing you. Please call back when you're ready. Goodbye!",
-                voice=voice,
-            )
-            resp.hangup()
-            return Response(str(resp), mimetype="text/xml")
+    session   = get_session(sid)
+    messages  = json.loads(session["messages"]) if session else []
+    collected = json.loads(session["data"])     if session else {}
 
-        # Mid-conversation silence — ask them to repeat
-        last_ai_msg = next(
-            (m["content"] for m in reversed(messages) if m["role"] == "assistant"), ""
-        )
-        voice      = config["ai"]["voice"]
-        gather_url = f"{request.host_url}webhook/twilio/gather?call_sid={call_sid}"
-        repeat_text = f"I'm sorry, I didn't hear you. {last_ai_msg}"
-        twiml = _twiml_response(repeat_text[:200], voice, gather_action=gather_url)
-        return Response(twiml, mimetype="text/xml")
+    # ── Handle silence / no speech ────────────────────────────────────────────
+    if silent or not speech:
+        if not messages:
+            # First turn, re-speak greeting
+            save_session(sid, caller, [], {}, False)
+            return Response(_gather(f"{_base()}/gather?sid={sid}", GREETING), mimetype="text/xml")
+        # Mid-call silence — ask them to repeat
+        last = next((m["content"] for m in reversed(messages) if m["role"] == "assistant"), "Could you repeat that?")
+        return Response(_gather(f"{_base()}/gather?sid={sid}", f"I'm sorry, I didn't catch that. {last}"), mimetype="text/xml")
 
-    # ── Check for urgency keywords ────────────────────────────────────────────
-    urgency_info = detect_urgency(caller_input, config)
-    if urgency_info["is_urgent"] and collected_data.get("urgency") != "URGENT":
-        collected_data["urgency"]        = "URGENT"
-        collected_data["urgency_reason"] = urgency_info["reason"]
-        logger.info("Urgency flag set: %s", urgency_info["reason"])
+    # ── Check for urgent keywords ─────────────────────────────────────────────
+    urgent, reason = is_urgent(speech)
+    if urgent and collected.get("urgency") != "URGENT":
+        collected["urgency"]      = "URGENT"
+        collected["urgency_note"] = reason
+        log.info("URGENT flag set: %s", reason)
 
-    # ── Add caller's words to message history ─────────────────────────────────
-    messages.append({"role": "user", "content": caller_input})
+    messages.append({"role": "user", "content": speech})
 
-    # ── Ask OpenAI for the next response ──────────────────────────────────────
-    ai_result      = get_ai_response(messages, collected_data, config)
-    ai_text        = ai_result["response"]
-    collected_data = ai_result["collected_data"]
-    is_complete    = ai_result["is_complete"]
+    # ── Get AI response ───────────────────────────────────────────────────────
+    result    = ai_reply(messages, collected)
+    say_text  = result["say"]
+    collected = result["data"]
+    done      = result["done"]
 
-    messages.append({"role": "assistant", "content": ai_text})
-    update_session(call_sid, messages, collected_data, is_complete)
+    messages.append({"role": "assistant", "content": say_text})
+    save_session(sid, caller, messages, collected, done)
 
-    voice = config["ai"]["voice"]
-
-    # ── End of conversation ───────────────────────────────────────────────────
-    if is_complete:
-        closing = config["ai"]["closing_message"].format(company_name=config["company"]["name"])
-
-        # Build a brief human-readable summary from collected data
-        summary_parts = []
-        if collected_data.get("name"):       summary_parts.append(f"Caller: {collected_data['name']}")
-        if collected_data.get("project_type"): summary_parts.append(f"Project: {collected_data['project_type']}")
-        if collected_data.get("timeline"):   summary_parts.append(f"Timeline: {collected_data['timeline']}")
-        call_summary = ". ".join(summary_parts) if summary_parts else "Information collected via AI receptionist."
-
+    # ── End of call ───────────────────────────────────────────────────────────
+    if done:
         lead = {
-            "call_sid":       call_sid,
-            "caller_number":  caller_number,
-            "call_summary":   call_summary,
-            "transcript":     json.dumps(messages),
-            **collected_data,
+            "call_sid":     sid,
+            "caller_id":    caller,
+            "summary":      _build_summary(collected),
+            "transcript":   json.dumps(messages),
+            "urgency_note": collected.pop("urgency_note", None),
+            **collected,
         }
         save_lead(lead)
-        _notify_async(lead)
+        threading.Thread(target=_notify, args=(lead,), daemon=True).start()
 
         resp = VoiceResponse()
-        resp.say(ai_text,  voice=voice)
+        resp.say(say_text, voice=AI_VOICE)
         resp.pause(length=1)
-        resp.say(closing,  voice=voice)
+        resp.say(CLOSING, voice=AI_VOICE)
         resp.hangup()
         return Response(str(resp), mimetype="text/xml")
 
-    # ── Continue conversation ─────────────────────────────────────────────────
-    gather_url = f"{request.host_url}webhook/twilio/gather?call_sid={call_sid}"
-    twiml = _twiml_response(ai_text, voice, gather_action=gather_url)
-    return Response(twiml, mimetype="text/xml")
+    return Response(_gather(f"{_base()}/gather?sid={sid}", say_text), mimetype="text/xml")
 
 
-@app.route("/webhook/twilio/status", methods=["POST"])
-def twilio_call_status():
-    """Twilio posts call status updates here (ringing, in-progress, completed, etc.)."""
-    call_sid   = request.form.get("CallSid", "")
-    call_status = request.form.get("CallStatus", "")
-    logger.info("Call status  call_sid=%s  status=%s", call_sid, call_status)
+@app.route("/status", methods=["POST"])
+def call_status():
+    """Twilio posts call lifecycle events here. We salvage partial leads on early hangup."""
+    sid    = request.form.get("CallSid", "")
+    status = request.form.get("CallStatus", "")
+    log.info("Call %s → %s", sid, status)
 
-    # If a call ended without completing the AI flow (caller hung up early),
-    # we still try to save whatever was collected.
-    if call_status == "completed":
-        session = get_session(call_sid)
-        if session and not session["is_complete"]:
-            collected_data = json.loads(session["collected_data"] or "{}")
-            messages       = json.loads(session["messages"]       or "[]")
-            if collected_data.get("name") or collected_data.get("phone"):
+    if status == "completed":
+        session = get_session(sid)
+        if session and not session["done"]:
+            collected = json.loads(session["data"] or "{}")
+            messages  = json.loads(session["messages"] or "[]")
+            # Only save if we got at least a name or phone
+            if collected.get("name") or collected.get("phone"):
                 lead = {
-                    "call_sid":      call_sid,
-                    "caller_number": request.form.get("From", "unknown"),
-                    "call_summary":  "Caller disconnected before completing intake.",
-                    "transcript":    json.dumps(messages),
-                    **collected_data,
+                    "call_sid":     sid,
+                    "caller_id":    request.form.get("From", "unknown"),
+                    "summary":      "Caller disconnected before completing intake.",
+                    "transcript":   json.dumps(messages),
+                    "urgency_note": collected.pop("urgency_note", None),
+                    **collected,
                 }
                 save_lead(lead)
-                _notify_async(lead)
-                logger.info("Partial lead saved for call_sid=%s", call_sid)
-
+                threading.Thread(target=_notify, args=(lead,), daemon=True).start()
     return "", 200
 
+# ── Notifications ─────────────────────────────────────────────────────────────
 
-# ── Vapi webhook (optional enhanced voice path) ───────────────────────────────
+def _notify(lead: dict):
+    if SEND_SMS:   _sms(lead)
+    if SEND_EMAIL: _email(lead)
 
-@app.route("/webhook/vapi", methods=["POST"])
-def vapi_webhook():
-    """
-    Vapi POSTs events here as the call progresses.
-
-    We handle two event types:
-      - end-of-call-report: full transcript after the call ends → extract lead, notify owner
-      - tool-calls: Vapi calls our 'save_lead' tool mid-call → save immediately
-    """
-    data       = request.get_json(force=True, silent=True) or {}
-    message    = data.get("message", {})
-    event_type = message.get("type", "")
-
-    logger.info("Vapi event: %s", event_type)
-
-    if event_type == "end-of-call-report":
-        transcript    = message.get("transcript", "")
-        summary       = message.get("summary", "")
-        msg_list      = message.get("messages", [])
-        caller_number = message.get("customer", {}).get("number", "unknown")
-        call_id       = message.get("call", {}).get("id", "vapi-" + datetime.utcnow().isoformat())
-
-        lead_data = extract_from_transcript(transcript, msg_list, config)
-        lead_data.update({
-            "call_sid":      call_id,
-            "caller_number": caller_number,
-            "transcript":    transcript,
-            "call_summary":  summary or lead_data.get("call_summary"),
-        })
-
-        urgency_info = detect_urgency(transcript, config)
-        if urgency_info["is_urgent"]:
-            lead_data["urgency"]        = "URGENT"
-            lead_data["urgency_reason"] = urgency_info["reason"]
-
-        save_lead(lead_data)
-        _notify_async(lead_data)
-        return jsonify({"status": "ok"}), 200
-
-    if event_type == "tool-calls":
-        # Vapi called our 'save_lead' function tool mid-conversation
-        results = []
-        for tc in message.get("toolCallList", []):
-            fn_name = tc.get("function", {}).get("name", "")
-            if fn_name == "save_lead":
-                try:
-                    args = json.loads(tc.get("function", {}).get("arguments", "{}"))
-                except json.JSONDecodeError:
-                    args = {}
-
-                args["call_sid"]      = message.get("call", {}).get("id", "")
-                args["caller_number"] = message.get("customer", {}).get("number", "unknown")
-                save_lead(args)
-                _notify_async(args)
-
-                results.append({
-                    "toolCallId": tc["id"],
-                    "result": (
-                        "Lead saved. Please thank the caller warmly and end the call."
-                    ),
-                })
-
-        return jsonify({"results": results}), 200
-
-    return "", 200
-
-
-# ── Simple read-only dashboard ────────────────────────────────────────────────
-
-@app.route("/leads", methods=["GET"])
-def view_leads():
-    """
-    Very basic HTML page listing recent leads — for quick review without a database tool.
-    In production you would protect this with authentication.
-    WARNING: This endpoint has no authentication. Only expose on a private network.
-    """
-    leads = get_all_leads(limit=50)
-
-    rows = ""
-    for lead in leads:
-        urgency_style = "color:red;font-weight:bold" if lead.get("urgency") == "URGENT" else ""
-        rows += (
-            f"<tr>"
-            f"<td>{lead.get('created_at','')}</td>"
-            f"<td>{lead.get('name','—')}</td>"
-            f"<td>{lead.get('phone') or lead.get('caller_number','—')}</td>"
-            f"<td>{lead.get('address','—')}</td>"
-            f"<td>{lead.get('project_type','—')}</td>"
-            f"<td>{lead.get('timeline','—')}</td>"
-            f"<td style='{urgency_style}'>{lead.get('urgency','normal').upper()}</td>"
-            f"</tr>"
+def _sms(lead):
+    if not all([TWILIO_SID, TWILIO_TOKEN, TWILIO_FROM, OWNER_PHONE]):
+        log.warning("SMS skipped — Twilio or owner phone not configured")
+        return
+    try:
+        urgency = lead.get("urgency", "normal").upper()
+        tag     = "🚨 URGENT" if urgency == "URGENT" else "NEW LEAD"
+        body    = "\n".join(filter(None, [
+            f"{tag} — {COMPANY_NAME}",
+            f"Name: {lead.get('name') or '—'}",
+            f"Phone: {lead.get('phone') or lead.get('caller_id') or '—'}",
+            f"Area: {lead.get('address') or '—'}",
+            f"Project: {lead.get('project_type') or '—'}",
+            f"Windows: {lead.get('window_count') or '—'}",
+            f"Timeline: {lead.get('timeline') or '—'}",
+            f"Call back: {lead.get('callback_time') or 'anytime'}",
+            f"⚠️ Reason: {lead.get('urgency_note')}" if urgency == "URGENT" else None,
+        ]))
+        TwilioClient(TWILIO_SID, TWILIO_TOKEN).messages.create(
+            body=body, from_=TWILIO_FROM, to=OWNER_PHONE
         )
+        log.info("SMS sent to owner")
+    except Exception as e:
+        log.error("SMS failed: %s", e)
 
-    html = f"""<!DOCTYPE html>
-<html>
-<head><title>Leads — {config['company']['name']}</title>
-<style>
-  body{{font-family:Arial,sans-serif;padding:20px;max-width:1100px;margin:auto}}
-  table{{border-collapse:collapse;width:100%}}
-  th,td{{border:1px solid #ccc;padding:8px 12px;text-align:left;font-size:13px}}
-  th{{background:#2980b9;color:#fff}}
-  tr:nth-child(even){{background:#f4f4f4}}
-</style>
-</head>
-<body>
-<h2>{config['company']['name']} — Recent Leads ({len(leads)})</h2>
-<table>
-<tr><th>Date/Time</th><th>Name</th><th>Phone</th><th>Area</th>
-    <th>Project</th><th>Timeline</th><th>Urgency</th></tr>
-{rows}
+def _email(lead):
+    if not all([SMTP_USER, SMTP_PASS, OWNER_EMAIL]):
+        log.warning("Email skipped — SMTP or owner email not configured")
+        return
+    try:
+        urgency   = lead.get("urgency", "normal").upper()
+        urgent    = urgency == "URGENT"
+        name      = lead.get("name") or "Unknown Caller"
+        subject   = f"{'🚨 URGENT — ' if urgent else ''}New Window Lead: {name} | {COMPANY_NAME}"
+        timestamp = datetime.now().strftime("%B %d, %Y at %I:%M %p")
+
+        # Parse transcript for display
+        raw = lead.get("transcript", "[]")
+        try:
+            turns = json.loads(raw)
+            transcript_html = "".join(
+                f"<tr style='background:{'#f5f5f5' if t['role']=='user' else '#fff'}'>"
+                f"<td style='padding:6px 10px;font-weight:bold;color:#555;width:80px;text-transform:uppercase'>{t['role']}</td>"
+                f"<td style='padding:6px 10px'>{t['content']}</td></tr>"
+                for t in turns
+            )
+            transcript_section = f"<table style='width:100%;border-collapse:collapse;font-size:13px'>{transcript_html}</table>"
+        except Exception:
+            transcript_section = f"<pre>{raw}</pre>"
+
+        def row(label, val):
+            return (f"<tr><td style='padding:8px 14px;font-weight:bold;color:#666;white-space:nowrap;width:160px'>{label}</td>"
+                    f"<td style='padding:8px 14px'>{val or '—'}</td></tr>")
+
+        color  = "#c0392b" if urgent else "#2980b9"
+        html   = f"""<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:20px;color:#333">
+<div style="background:{color};color:#fff;padding:16px 20px;border-radius:6px 6px 0 0">
+  <h2 style="margin:0">{'🚨 URGENT — ' if urgent else ''}New Window Lead</h2>
+  <p style="margin:4px 0 0;opacity:.85">{COMPANY_NAME} &bull; {timestamp}</p>
+</div>
+<table style="width:100%;border-collapse:collapse;border:1px solid #ddd;border-top:0">
+  {row('Name', lead.get('name'))}{row('Phone', lead.get('phone') or lead.get('caller_id'))}
+  {row('Address / Area', lead.get('address'))}{row('Project Type', lead.get('project_type'))}
+  {row('# of Windows', lead.get('window_count'))}{row('Timeline', lead.get('timeline'))}
+  {row('Best Callback', lead.get('callback_time') or 'Anytime')}{row('Email', lead.get('email'))}
+  {row('Urgency', f"<strong style='color:{color}'>{urgency}</strong>")}
+  {row('Notes', lead.get('notes'))}
 </table>
+{'<div style="background:#fdecea;border:1px solid #e74c3c;padding:12px;margin-top:10px;border-radius:4px">'
+ f'<strong style="color:#c0392b">⚠️ Urgency reason: {lead.get("urgency_note","")}</strong></div>' if urgent else ''}
+<h3 style="margin-top:24px">Summary</h3>
+<p style="background:#f4f4f4;padding:12px;border-radius:4px">{lead.get('summary') or 'No summary.'}</p>
+<h3>Transcript</h3>{transcript_section}
+<p style="font-size:11px;color:#999;margin-top:20px">Caller ID: {lead.get('caller_id') or '—'} &bull; Call SID: {lead.get('call_sid') or '—'}</p>
 </body></html>"""
-    return html
+
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"]    = SMTP_USER
+        msg["To"]      = OWNER_EMAIL
+        msg.attach(MIMEText(html, "html"))
+
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as s:
+            s.ehlo(); s.starttls(); s.login(SMTP_USER, SMTP_PASS)
+            s.sendmail(SMTP_USER, OWNER_EMAIL, msg.as_string())
+        log.info("Email sent to owner")
+    except Exception as e:
+        log.error("Email failed: %s", e)
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _base() -> str:
+    """Return the public base URL for constructing webhook action URLs."""
+    public = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    if public:
+        return public
+    # Fall back to the request host (works when Twilio calls the real server)
+    return request.host_url.rstrip("/")
+
+def _build_summary(data: dict) -> str:
+    parts = [p for p in [
+        data.get("name") and f"Caller: {data['name']}",
+        data.get("project_type") and f"Project: {data['project_type']}",
+        data.get("window_count") and f"{data['window_count']} windows",
+        data.get("address") and f"in {data['address']}",
+        data.get("timeline") and f"Timeline: {data['timeline']}",
+    ] if p]
+    return ". ".join(parts) + "." if parts else "Lead collected via AI receptionist."
+
+# ── Leads dashboard (simple, no login — keep on private network) ──────────────
+
+@app.route("/leads")
+def leads_page():
+    with _db() as conn:
+        rows = conn.execute("SELECT * FROM leads ORDER BY created_at DESC LIMIT 100").fetchall()
+    rows = [dict(r) for r in rows]
+
+    trs = ""
+    for r in rows:
+        urg   = r.get("urgency","normal").upper()
+        style = "color:red;font-weight:bold" if urg == "URGENT" else ""
+        trs  += (f"<tr><td>{r.get('created_at','')[:16]}</td>"
+                 f"<td>{r.get('name') or '—'}</td>"
+                 f"<td>{r.get('phone') or r.get('caller_id') or '—'}</td>"
+                 f"<td>{r.get('address') or '—'}</td>"
+                 f"<td>{r.get('project_type') or '—'}</td>"
+                 f"<td>{r.get('timeline') or '—'}</td>"
+                 f"<td style='{style}'>{urg}</td></tr>")
+
+    return f"""<!DOCTYPE html><html>
+<head><title>Leads — {COMPANY_NAME}</title>
+<style>body{{font-family:Arial,sans-serif;padding:20px;max-width:1100px;margin:auto}}
+table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ccc;padding:8px 12px;font-size:13px;text-align:left}}
+th{{background:#2980b9;color:#fff}}tr:nth-child(even){{background:#f9f9f9}}</style></head>
+<body><h2>{COMPANY_NAME} — Leads ({len(rows)})</h2>
+<table><tr><th>Date</th><th>Name</th><th>Phone</th><th>Area</th><th>Project</th><th>Timeline</th><th>Urgency</th></tr>
+{trs}</table></body></html>"""
 
 
-@app.route("/health", methods=["GET"])
+@app.route("/health")
 def health():
-    """Simple liveness check."""
-    return jsonify({"status": "ok", "company": config["company"]["name"]})
+    return jsonify({"status": "ok", "company": COMPANY_NAME})
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+# ── Start ─────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     init_db()
     port = int(os.getenv("PORT", 5000))
-    logger.info("Starting AI Receptionist for %s on port %d", config["company"]["name"], port)
+    log.info("AI Receptionist ready — %s — port %d", COMPANY_NAME, port)
     app.run(host="0.0.0.0", port=port, debug=os.getenv("FLASK_ENV") == "development")
